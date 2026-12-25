@@ -1,0 +1,1668 @@
+---
+title: "PISA 2025 - AI use and student performance"
+subtitle: "Global pooled regressions, self-selection, and overlap-weighted comparisons"
+author: "Stoycho Rusinov"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+editor_options:
+  markdown:
+    wrap: 80
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = TRUE,
+  message = FALSE,
+  cache = TRUE,
+  cache.lazy = FALSE,
+  cache.path = "PISA_AI_global_cache/"
+)
+```
+
+# Purpose of this file
+
+This file is intentionally written as a transparent analysis script rather than
+a compact programming exercise. The same small number of helper functions are
+reused, but the empirical steps are kept explicit so that the sample, weights,
+equations, and comparisons can be audited directly.
+
+There is no manually selected country list. Every country or economy appearing
+in `CNT` in the PISA 2025 student public-use file is eligible for the analysis.
+A country can disappear from a particular model only because the variables
+required by that model are unavailable for that country or because the model has
+no usable within-country or within-school variation. Those losses are reported
+explicitly.
+
+The empirical analysis has three parts.
+
+1.  Seven pooled achievement specifications for each of the four AI-use
+    questions.
+2.  Models describing observable self-selection into the five AI-frequency
+    groups.
+3.  Pairwise propensity-score and overlap-weighted comparisons of Yearly,
+    Monthly, Weekly, and Daily users with Never users.
+
+All achievement regressions use all ten plausible values. Sampling uncertainty
+is computed with the 80 official PISA Fay replicate weights. The self-selection
+logits also use the replicate weights. In the overlap-weighted analysis the
+propensity model itself is re-estimated under every replicate weight before the
+corresponding outcome regression is estimated.
+
+# Configuration
+
+```{r config, cache=FALSE}
+DATA_FILE <- "CY09_MS_STU_PUF.sav"
+OUTPUT_DIR <- "PISA_AI_global_results"
+
+# PISA uses 80 Fay-BRR replicate weights. The Fay factor is 0.5.
+N_REPLICATES <- 80
+N_PV <- 10
+FAY_FACTOR <- 0.5
+COUNTRY_TOTAL_WEIGHT <- 1000
+
+# fixest can use several CPU threads internally while the R code remains sequential.
+N_THREADS <- 4
+fixest::setFixest_nthreads(N_THREADS)
+
+AI_ITEMS <- c(
+  summarize = "ST438Q01DA",
+  research  = "ST438Q02DA",
+  drafting  = "ST438Q03DA",
+  learning  = "ST438Q04DA"
+)
+
+AI_ITEM_LABELS <- c(
+  summarize = "Summarizing",
+  research  = "Preliminary research",
+  drafting  = "Drafting texts",
+  learning  = "Help with learning"
+)
+
+FREQUENCY_LABELS <- c("Never", "Yearly", "Monthly", "Weekly", "Daily")
+FREQUENCY_CODES <- setNames(1:5, FREQUENCY_LABELS)
+
+DOMAINS <- c("SCIE", "MATH", "READ", "CMPS")
+DOMAIN_LABELS <- c(
+  SCIE = "Science",
+  MATH = "Mathematics",
+  READ = "Reading",
+  CMPS = "CMPS"
+)
+
+# Ten plausible values in each of the four achievement domains.
+OUTCOMES <- unlist(lapply(DOMAINS, function(d) paste0("PV", seq_len(N_PV), d)))
+REPLICATE_WEIGHTS <- paste0("W_FSTURWT", 1:N_REPLICATES)
+
+# Candidate rich controls used in the third empirical section. The code does not
+# pretend that these variables are available everywhere. Country coverage is
+# reported before estimation and again for every pairwise model.
+RICH_SOURCE_VARS <- c(
+  "PERSEV",
+  "CURIO",
+  "GOALSET",
+  "SELFREG",
+  "BELONG",
+  "FAMSUP",
+  "EFFORT1"
+)
+
+RICH_ANALYSIS_VARS <- c(
+  "persev",
+  "curio",
+  "goalset",
+  "selfreg",
+  "belong",
+  "famsup",
+  "effort1"
+)
+
+PANEL_SPECIFICATIONS <- tibble::tribble(
+  ~spec, ~label, ~rhs, ~fixed_effect,
+  "M1", "AI frequency only",
+  "i(ai_category, ref = 'Never')", NA_character_,
+  "M2", "+ country fixed effects",
+  "i(ai_category, ref = 'Never')", "country",
+  "M3", "+ ESCS",
+  "i(ai_category, ref = 'Never') + escs", "country",
+  "M4", "+ demographics",
+  "i(ai_category, ref = 'Never') + escs + female + i(immig, ref = 'Native')", "country",
+  "M5", "+ AI x ESCS",
+  "i(ai_category, ref = 'Never') + i(ai_category, escs, ref = 'Never') + escs + female + i(immig, ref = 'Native')", "country",
+  "M6", "school fixed effects",
+  "i(ai_category, ref = 'Never') + escs + female + i(immig, ref = 'Native')", "school",
+  "M7", "school fixed effects + AI x ESCS",
+  "i(ai_category, ref = 'Never') + i(ai_category, escs, ref = 'Never') + escs + female + i(immig, ref = 'Native')", "school"
+)
+
+fs::dir_create(OUTPUT_DIR)
+if (!file.exists(DATA_FILE)) stop("DATA_FILE was not found: ", DATA_FILE)
+```
+
+# Packages
+
+```{r packages}
+library(haven)
+library(dplyr)
+library(tidyr)
+library(tibble)
+library(purrr)
+library(stringr)
+library(fixest)
+library(readr)
+library(fs)
+library(knitr)
+```
+
+# Read the source data
+
+Only variables used below are read. No country filter is applied.
+
+```{r read-data}
+required_columns <- c(
+  "CNT", "CNTSCHID", "W_FSTUWT", "ESCS", "MALE", "IMMIG",
+  unname(AI_ITEMS),
+  RICH_SOURCE_VARS,
+  OUTCOMES,
+  REPLICATE_WEIGHTS
+)
+
+pisa_source <- haven::read_sav(
+  DATA_FILE,
+  col_select = dplyr::all_of(required_columns)
+) %>%
+  mutate(across(everything(), haven::zap_labels))
+
+missing_columns <- setdiff(required_columns, names(pisa_source))
+if (length(missing_columns) > 0) {
+  stop("These required variables are absent from the PISA file: ",
+       paste(missing_columns, collapse = ", "))
+}
+
+ALL_COUNTRIES <- sort(unique(as.character(pisa_source$CNT)))
+ALL_COUNTRIES <- ALL_COUNTRIES[!is.na(ALL_COUNTRIES) & ALL_COUNTRIES != ""]
+
+cat("Students in source file:", nrow(pisa_source), "\n")
+cat("Countries/economies in CNT:", length(ALL_COUNTRIES), "\n")
+```
+
+# Construct the analysis variables once
+
+The PISA questionnaire uses special missing-value codes. The helper functions
+below retain only the substantive response categories used by this analysis.
+
+```{r construct-data}
+valid_frequency <- function(x) {
+  x <- as.numeric(x)
+  ifelse(x %in% 1:5, x, NA_real_)
+}
+
+valid_wle <- function(x) {
+  x <- as.numeric(x)
+  ifelse(is.finite(x) & x < 90, x, NA_real_)
+}
+
+valid_effort <- function(x) {
+  x <- as.numeric(x)
+  ifelse(x %in% 1:10, x, NA_real_)
+}
+
+pisa <- pisa_source %>%
+  transmute(
+    country = as.character(CNT),
+    school = ifelse(
+      is.na(CNTSCHID),
+      NA_character_,
+      paste(as.character(CNT), as.character(CNTSCHID), sep = "_")
+    ),
+
+    W_FSTUWT = as.numeric(W_FSTUWT),
+    across(all_of(REPLICATE_WEIGHTS), as.numeric),
+
+    escs = as.numeric(ESCS),
+    female = ifelse(as.numeric(MALE) %in% c(0, 1),
+                    1 - as.numeric(MALE), NA_real_),
+    immig_code = ifelse(as.numeric(IMMIG) %in% 1:3,
+                        as.numeric(IMMIG), NA_real_),
+
+    summarize = valid_frequency(ST438Q01DA),
+    research  = valid_frequency(ST438Q02DA),
+    drafting  = valid_frequency(ST438Q03DA),
+    learning  = valid_frequency(ST438Q04DA),
+
+    persev = valid_wle(PERSEV),
+    curio = valid_wle(CURIO),
+    goalset = valid_wle(GOALSET),
+    selfreg = valid_wle(SELFREG),
+    belong = valid_wle(BELONG),
+    famsup = valid_wle(FAMSUP),
+    effort1 = valid_effort(EFFORT1),
+
+    across(all_of(OUTCOMES), as.numeric)
+  ) %>%
+  mutate(
+    immig = factor(
+      immig_code,
+      levels = 1:3,
+      labels = c("Native", "Second generation", "First generation")
+    ),
+    second_gen = ifelse(is.na(immig_code), NA_real_, as.numeric(immig_code == 2)),
+    first_gen = ifelse(is.na(immig_code), NA_real_, as.numeric(immig_code == 3))
+  )
+
+# There is deliberately no `filter(country %in% ...)` statement in this file.
+stopifnot(setequal(sort(unique(pisa$country[!is.na(pisa$country)])), ALL_COUNTRIES))
+```
+
+# Country and variable coverage
+
+Before estimating anything, inspect which countries actually contain valid
+answers to each AI item and to the rich behavioural variables.
+
+```{r coverage}
+country_coverage <- pisa %>%
+  group_by(country) %>%
+  summarise(
+    students = n(),
+    schools = n_distinct(school, na.rm = TRUE),
+    valid_summarize = sum(!is.na(summarize)),
+    valid_research = sum(!is.na(research)),
+    valid_drafting = sum(!is.na(drafting)),
+    valid_learning = sum(!is.na(learning)),
+    valid_escs = sum(is.finite(escs)),
+    valid_female = sum(!is.na(female)),
+    valid_immig = sum(!is.na(immig)),
+    valid_persev = sum(is.finite(persev)),
+    valid_curio = sum(is.finite(curio)),
+    valid_goalset = sum(is.finite(goalset)),
+    valid_selfreg = sum(is.finite(selfreg)),
+    valid_belong = sum(is.finite(belong)),
+    valid_famsup = sum(is.finite(famsup)),
+    valid_effort1 = sum(is.finite(effort1)),
+    .groups = "drop"
+  ) %>%
+  arrange(country)
+
+knitr::kable(country_coverage, digits = 0,
+             caption = "Country/economy coverage before model-specific restrictions")
+
+readr::write_csv(country_coverage,
+                 fs::path(OUTPUT_DIR, "country_variable_coverage.csv"))
+```
+
+# Weighting and inference
+
+## Equal-country weighting in pooled achievement models
+
+The original pooled outcome regressions gave each country the same total weight.
+That convention is retained. For student $i$ in country $c$, the normalized
+final weight is
+
+$$w^*_{ic}=1000\frac{w_{ic}}{\sum_{j\in c}w_{jc}}.$$
+
+The same normalization is performed separately for every replicate weight. Thus,
+for replicate $r$,
+
+$$w^*_{icr}=1000\frac{w_{icr}}{\sum_{j\in c}w_{jcr}}.$$
+
+This keeps the estimand fixed when the replicate weights change.
+
+## Fay replicate variance
+
+For one plausible value, let $\hat\beta$ be the coefficient estimated with the
+final weight and let $\hat\beta_r$ be the same coefficient estimated with
+replicate weight $r$. With 80 replicates and Fay factor $k=0.5$, the sampling
+variance is
+
+$$U=\frac{1}{80(1-k)^2}
+\sum_{r=1}^{80}(\hat\beta_r-\hat\beta)^2
+=\frac{1}{20}\sum_{r=1}^{80}(\hat\beta_r-\hat\beta)^2.$$
+
+## Combining ten plausible values
+
+For $M=10$ plausible values, let $\hat\beta_m$ and $U_m$ denote the coefficient
+and its Fay sampling variance for plausible value $m$. The pooled coefficient is
+
+$$\bar\beta=\frac{1}{M}\sum_{m=1}^{M}\hat\beta_m.$$
+
+The average sampling variance and between-plausible-value variance are
+
+$$\bar U=\frac{1}{M}\sum_{m=1}^{M}U_m,
+\qquad
+B=\frac{1}{M-1}\sum_{m=1}^{M}(\hat\beta_m-\bar\beta)^2.$$
+
+The reported total variance is
+
+$$T=\bar U+\left(1+\frac{1}{M}\right)B,
+\qquad SE=\sqrt{T}.$$
+
+Normal approximations are used for the reported two-sided p-values and 95%
+intervals.
+
+```{r helper-functions}
+# ---------- Weight helpers ----------
+
+normalize_within_country <- function(country, weight, total = COUNTRY_TOTAL_WEIGHT) {
+  answer <- rep(0, length(weight))
+  groups <- split(seq_along(weight), country)
+
+  for (idx in groups) {
+    denominator <- sum(weight[idx], na.rm = TRUE)
+    if (is.finite(denominator) && denominator > 0) {
+      answer[idx] <- total * weight[idx] / denominator
+    }
+  }
+
+  answer
+}
+
+# For overlap weighting we first multiply the PISA weight by the overlap weight,
+# then renormalize that product so that every represented country again sums to 1000.
+make_overlap_analysis_weight <- function(country, pisa_weight, overlap_weight) {
+  combined <- pisa_weight * overlap_weight
+  normalize_within_country(country, combined)
+}
+
+# ---------- Formula helper ----------
+
+make_multi_outcome_formula <- function(rhs, fixed_effect = NA_character_) {
+  lhs <- paste0("c(", paste(OUTCOMES, collapse = ", "), ")")
+
+  if (is.na(fixed_effect)) {
+    formula_text <- paste(lhs, "~", rhs)
+  } else {
+    formula_text <- paste(lhs, "~", rhs, "|", fixed_effect)
+  }
+
+  as.formula(formula_text)
+}
+
+# ---------- Extraction helper ----------
+
+# A fixest multi-outcome call produces one fitted model per plausible value.
+# This function converts those fitted models into a simple data frame containing
+# only outcome name, coefficient name, and coefficient estimate.
+extract_multi_coefficients <- function(fit) {
+  model_info <- fixest::models(fit)
+  model_list <- as.list(fit)
+
+  if (nrow(model_info) != length(model_list)) {
+    stop("Unexpected fixest multi-model structure.")
+  }
+
+  pieces <- vector("list", length(model_list))
+
+  for (j in seq_along(model_list)) {
+    b <- coef(model_list[[j]])
+    pieces[[j]] <- tibble(
+      outcome = as.character(model_info$lhs[j]),
+      term = names(b),
+      estimate = as.numeric(b)
+    )
+  }
+
+  result <- bind_rows(pieces)
+  attr(result, "nobs") <- nobs(model_list[[1]])
+  attr(result, "used_rows") <- fixest::obs(model_list[[1]])
+  result
+}
+
+fit_multi_outcome <- function(data, formula, weight) {
+  # PISA replicate weights can be exactly zero. A zero replicate weight means that
+  # the observation contributes nothing to that replicate, so it is removed before
+  # the fixest call. This also avoids asking fixest to accept zero analysis weights.
+  positive_rows <- which(is.finite(weight) & weight > 0)
+
+  if (length(positive_rows) == 0) {
+    stop("No positive weights are available for this fit.")
+  }
+
+  fit_data <- data[positive_rows, , drop = FALSE]
+  fit_weight <- weight[positive_rows]
+
+  fit <- fixest::feols(
+    formula,
+    data = fit_data,
+    weights = fit_weight,
+    notes = FALSE,
+    warn = FALSE
+  )
+
+  out <- extract_multi_coefficients(fit)
+
+  # Convert fixest's row numbers back to row numbers in the data object supplied
+  # to this helper.
+  used_local <- attr(out, "used_rows")
+  attr(out, "used_rows") <- positive_rows[used_local]
+
+  out
+}
+
+# ---------- Fay variance and plausible-value pooling ----------
+
+add_fay_variance <- function(full_estimates, replicate_estimates) {
+  fay_multiplier <- 1 / (N_REPLICATES * (1 - FAY_FACTOR)^2)
+
+  variance_table <- replicate_estimates %>%
+    left_join(
+      full_estimates %>%
+        select(outcome, term, full_estimate = estimate),
+      by = c("outcome", "term")
+    ) %>%
+    group_by(outcome, term) %>%
+    summarise(
+      replicates_found = n_distinct(replicate),
+      all_finite = all(is.finite(replicate_estimate)),
+      sampling_variance = fay_multiplier *
+        sum((replicate_estimate - full_estimate)^2),
+      .groups = "drop"
+    )
+
+  if (any(variance_table$replicates_found != N_REPLICATES) ||
+      any(!variance_table$all_finite)) {
+    stop("At least one coefficient is missing from one or more replicate fits.")
+  }
+
+  result <- full_estimates %>%
+    left_join(
+      variance_table %>% select(-replicates_found, -all_finite),
+      by = c("outcome", "term")
+    )
+
+  if (any(!is.finite(result$sampling_variance))) {
+    stop("A full-sample coefficient has no complete Fay replicate variance.")
+  }
+
+  result
+}
+
+pool_plausible_values <- function(estimates_with_variance) {
+
+  # IMPORTANT:
+  # Keep the ten PV-specific estimates intact while calculating their variance.
+  # Do not overwrite `estimate` with its mean inside the same summarise() call,
+  # because then var(estimate) would be the variance of a single pooled number.
+
+  pooled <- estimates_with_variance %>%
+    mutate(
+      domain = stringr::str_extract(
+        stringr::str_to_upper(outcome),
+        "SCIE|MATH|READ|CMPS"
+      ),
+      pv = readr::parse_number(outcome)
+    ) %>%
+    group_by(domain, term) %>%
+    summarise(
+      M = n(),
+      pooled_estimate = mean(estimate),
+      within_variance = mean(sampling_variance),
+      between_variance = var(estimate),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      total_variance =
+        within_variance + (1 + 1 / M) * between_variance,
+      se = sqrt(total_variance),
+      z = pooled_estimate / se,
+      p = 2 * pnorm(-abs(z)),
+      lower_95 = pooled_estimate - 1.96 * se,
+      upper_95 = pooled_estimate + 1.96 * se
+    ) %>%
+    rename(estimate = pooled_estimate)
+
+  # These checks are deliberately simple. They make a pooling failure visible
+  # immediately instead of letting the R Markdown run for hours and export NAs.
+  if (any(pooled$M < 2)) {
+    stop("Plausible-value pooling failed: at least one coefficient has fewer than two PV estimates.")
+  }
+
+  if (any(pooled$M != N_PV)) {
+    warning("At least one coefficient was not available for all plausible values. Check M in the pooled output.")
+  }
+
+  if (any(!is.finite(pooled$se))) {
+    stop("Plausible-value pooling failed: at least one pooled standard error is not finite.")
+  }
+
+  pooled
+}
+
+stars_from_p <- function(p) {
+  ifelse(p < 0.001, "***",
+         ifelse(p < 0.01, "**",
+                ifelse(p < 0.05, "*", "")))
+}
+
+format_estimate_cell <- function(estimate, se, p) {
+  paste0(sprintf("%.2f", estimate), stars_from_p(p),
+         "<br>(", sprintf("%.2f", se), ")")
+}
+
+# ---------- One complete replicate-weighted multi-outcome regression ----------
+
+estimate_multi_with_replicates <- function(data, formula,
+                                           weight_mode = c("equal_country", "raw")) {
+  weight_mode <- match.arg(weight_mode)
+
+  if (weight_mode == "equal_country") {
+    final_weight <- normalize_within_country(data$country, data$W_FSTUWT)
+  } else {
+    final_weight <- data$W_FSTUWT
+  }
+
+  full <- fit_multi_outcome(data, formula, final_weight)
+  full_nobs <- attr(full, "nobs")
+  full_used_rows <- attr(full, "used_rows")
+
+  replicate_pieces <- vector("list", N_REPLICATES)
+
+  for (r in 1:N_REPLICATES) {
+    weight_name <- REPLICATE_WEIGHTS[r]
+
+    if (weight_mode == "equal_country") {
+      this_weight <- normalize_within_country(
+        data$country,
+        data[[weight_name]]
+      )
+    } else {
+      this_weight <- data[[weight_name]]
+    }
+
+    this_fit <- fit_multi_outcome(data, formula, this_weight)
+
+    replicate_pieces[[r]] <- this_fit %>%
+      transmute(
+        outcome,
+        term,
+        replicate = r,
+        replicate_estimate = estimate
+      )
+  }
+
+  replicate_estimates <- bind_rows(replicate_pieces)
+
+  with_variance <- add_fay_variance(full, replicate_estimates)
+  pooled <- pool_plausible_values(with_variance)
+
+  list(
+    pooled = pooled,
+    full_by_pv = with_variance,
+    nobs = full_nobs,
+    used_rows = full_used_rows
+  )
+}
+
+# ---------- Simple weighted balance diagnostics ----------
+
+weighted_mean_simple <- function(x, w) {
+  good <- is.finite(x) & is.finite(w) & w > 0
+  if (!any(good)) return(NA_real_)
+  weighted.mean(x[good], w[good])
+}
+
+weighted_var_simple <- function(x, w) {
+  good <- is.finite(x) & is.finite(w) & w > 0
+  x <- x[good]
+  w <- w[good]
+  if (length(x) < 2 || sum(w) <= 0) return(NA_real_)
+
+  m <- weighted.mean(x, w)
+  sum(w * (x - m)^2) / sum(w)
+}
+
+weighted_smd <- function(x, treatment, w) {
+  x1 <- x[treatment == 1]
+  w1 <- w[treatment == 1]
+  x0 <- x[treatment == 0]
+  w0 <- w[treatment == 0]
+
+  m1 <- weighted_mean_simple(x1, w1)
+  m0 <- weighted_mean_simple(x0, w0)
+  v1 <- weighted_var_simple(x1, w1)
+  v0 <- weighted_var_simple(x0, w0)
+
+  denominator <- sqrt((v1 + v0) / 2)
+  if (!is.finite(denominator) || denominator == 0) return(NA_real_)
+
+  (m1 - m0) / denominator
+}
+
+weight_ess <- function(w) {
+  w <- w[is.finite(w) & w > 0]
+  if (length(w) == 0) return(NA_real_)
+  sum(w)^2 / sum(w^2)
+}
+```
+
+# 1. Pooled achievement regressions
+
+## Model sequence
+
+Let $g$ denote one of the four non-reference AI-use frequencies and let
+$1(AI_i=g)$ be its indicator. The general pooled achievement model is
+
+$$Y_{iscm}=\sum_g \beta_g 1(AI_i=g)+X_i'\gamma+\alpha+\varepsilon_{iscm},$$
+
+where $Y_{iscm}$ is one plausible value of achievement for student $i$ in school
+$s$ and country $c$. Never use is the reference category.
+
+The seven specifications are deliberately identical to the sequence in the
+original analysis.
+
+```{r specification-table}
+spec_display <- PANEL_SPECIFICATIONS %>%
+  transmute(
+    Model = spec,
+    Description = label,
+    `Country FE` = ifelse(fixed_effect == "country", "Yes", "No"),
+    `School FE` = ifelse(fixed_effect == "school", "Yes", "No"),
+    `ESCS` = ifelse(spec %in% c("M3", "M4", "M5", "M6", "M7"), "Yes", "No"),
+    `Demographics` = ifelse(spec %in% c("M4", "M5", "M6", "M7"), "Yes", "No"),
+    `AI x ESCS` = ifelse(spec %in% c("M5", "M7"), "Yes", "No")
+  )
+
+knitr::kable(spec_display, caption = "Seven pooled achievement specifications")
+```
+
+The specifications are
+
+$$M1:\quad Y=AI+\varepsilon,$$
+
+$$M2:\quad Y=AI+\alpha_c+\varepsilon,$$
+
+$$M3:\quad Y=AI+ESCS+\alpha_c+\varepsilon,$$
+
+$$M4:\quad Y=AI+ESCS+Female+Immigrant+\alpha_c+\varepsilon,$$
+
+$$M5:\quad Y=AI+(AI\times ESCS)+ESCS+Female+Immigrant+\alpha_c+\varepsilon,$$
+
+$$M6:\quad Y=AI+ESCS+Female+Immigrant+\alpha_s+\varepsilon,$$
+
+$$M7:\quad Y=AI+(AI\times ESCS)+ESCS+Female+Immigrant+\alpha_s+\varepsilon.$$
+
+In $M5$ and $M7$, the reported main AI-frequency coefficients are evaluated at
+$ESCS=0$.
+
+## Prepare one common core sample for each AI question
+
+The seven specifications for a given AI question use the same basic prepared
+sample. This prevents a change in coefficient from being mechanically driven by
+adding ESCS, gender, or immigrant status at a later specification. School
+fixed-effects models can still drop schools with no usable within-school
+identifying variation.
+
+```{r panel-samples}
+panel_samples <- list()
+panel_sample_audit <- list()
+
+for (item in names(AI_ITEMS)) {
+  dat <- pisa %>%
+    mutate(
+      ai_use = .data[[item]],
+      ai_category = factor(
+        ai_use,
+        levels = 1:5,
+        labels = FREQUENCY_LABELS
+      )
+    ) %>%
+    filter(
+      !is.na(country),
+      !is.na(school),
+      !is.na(ai_use),
+      is.finite(escs),
+      !is.na(female),
+      !is.na(immig),
+      is.finite(W_FSTUWT),
+      W_FSTUWT > 0
+    )
+
+  panel_samples[[item]] <- dat
+
+  panel_sample_audit[[item]] <- tibble(
+    item = item,
+    students = nrow(dat),
+    schools = n_distinct(dat$school),
+    countries = n_distinct(dat$country)
+  )
+}
+
+panel_sample_audit <- bind_rows(panel_sample_audit)
+knitr::kable(panel_sample_audit,
+             caption = "Prepared samples for the seven-specification achievement sequence")
+```
+
+## Estimate all four AI questions and all seven specifications
+
+Each call below fits all 40 achievement variables at once. The outer loops are
+left explicit so the analyst can see exactly which item and which model is
+running.
+
+```{r panel-estimation, cache=TRUE}
+panel_results_list <- list()
+panel_model_audit <- list()
+result_counter <- 1
+audit_counter <- 1
+
+for (item in names(AI_ITEMS)) {
+  dat <- panel_samples[[item]]
+
+  cat("\nAI item:", item, "\n")
+
+  for (s in seq_len(nrow(PANEL_SPECIFICATIONS))) {
+    spec <- PANEL_SPECIFICATIONS$spec[s]
+    rhs <- PANEL_SPECIFICATIONS$rhs[s]
+    fixed_effect <- PANEL_SPECIFICATIONS$fixed_effect[s]
+
+    cat("  Running", spec, "\n")
+
+    fml <- make_multi_outcome_formula(rhs, fixed_effect)
+    fitted <- estimate_multi_with_replicates(
+      data = dat,
+      formula = fml,
+      weight_mode = "equal_country"
+    )
+
+    panel_results_list[[result_counter]] <- fitted$pooled %>%
+      mutate(item = item, spec = spec)
+    result_counter <- result_counter + 1
+
+    used <- fitted$used_rows
+    panel_model_audit[[audit_counter]] <- tibble(
+      item = item,
+      spec = spec,
+      students = fitted$nobs,
+      schools = n_distinct(dat$school[used]),
+      countries = n_distinct(dat$country[used])
+    )
+    audit_counter <- audit_counter + 1
+  }
+}
+
+panel_results <- bind_rows(panel_results_list)
+panel_model_audit <- bind_rows(panel_model_audit)
+
+readr::write_csv(panel_results,
+                 fs::path(OUTPUT_DIR, "panel_regression_results.csv"))
+readr::write_csv(panel_model_audit,
+                 fs::path(OUTPUT_DIR, "panel_regression_sample_audit.csv"))
+```
+
+## Four seven-model regression tables
+
+Each table corresponds to one AI question. Rows are the four non-reference
+frequencies within each achievement domain. Columns are the seven
+specifications.
+
+```{r panel-tables, results='asis'}
+panel_table_data <- panel_results %>%
+  filter(
+    stringr::str_detect(term, "^ai_category::"),
+    !stringr::str_detect(term, ":escs$")
+  ) %>%
+  mutate(
+    frequency = stringr::str_remove(term, "^ai_category::"),
+    frequency = factor(frequency, levels = FREQUENCY_LABELS[-1]),
+    domain = factor(domain, levels = DOMAINS),
+    spec = factor(spec, levels = PANEL_SPECIFICATIONS$spec),
+    cell = format_estimate_cell(estimate, se, p)
+  )
+
+for (item in names(AI_ITEMS)) {
+  cat("\n\n### ", AI_ITEM_LABELS[[item]], "\n\n", sep = "")
+
+  tab <- panel_table_data %>%
+    filter(.data$item == .env$item) %>%
+    mutate(
+      Domain = DOMAIN_LABELS[as.character(domain)],
+      Frequency = as.character(frequency)
+    ) %>%
+    select(Domain, Frequency, spec, cell) %>%
+    pivot_wider(names_from = spec, values_from = cell) %>%
+    arrange(factor(Domain, levels = DOMAIN_LABELS),
+            factor(Frequency, levels = FREQUENCY_LABELS[-1]))
+
+  print(knitr::kable(
+    tab,
+    escape = FALSE,
+    caption = paste0(
+      AI_ITEM_LABELS[[item]],
+      ". Coefficients are score-point differences from Never users; ",
+      "SEs combine 80 Fay replicates and ten plausible values."
+    )
+  ))
+
+  cat("\n")
+}
+```
+
+```{r panel-audit-table}
+knitr::kable(
+  panel_model_audit,
+  caption = "Students, schools, and countries/economies used by each pooled achievement model"
+)
+```
+
+# 2. Observable self-selection into AI frequency
+
+## Equation
+
+For AI item $q$ and frequency category $g$, define
+
+$$D_{iqg}=1(AI_{iq}=g).$$
+
+A separate one-versus-rest logit is estimated for each of the five frequency
+categories
+
+$$\log\left(
+\frac{Pr(D_{iqg}=1)}{1-Pr(D_{iqg}=1)}
+\right)
+=
+\alpha_{cg}
++\rho_g ESCS_i
++\delta_g Female_i
++\kappa_{2g}SecondGen_i
++\kappa_{3g}FirstGen_i.$$
+
+The model has country fixed effects. It contains no achievement measure.
+Therefore there are no plausible values in this section. The final student
+weight is used for the point estimate and the 80 replicate weights provide the
+sampling variance. Unlike the pooled achievement regressions, these models
+retain the raw PISA weight scale, so larger represented student populations
+receive more influence.
+
+## Helper for one replicate-weighted logit
+
+```{r selection-helper}
+fit_selection_logit <- function(data, category_code) {
+  dat <- data %>%
+    mutate(selection_outcome = as.numeric(ai_use == category_code))
+
+  fml <- selection_outcome ~
+    escs + female + i(immig, ref = "Native") | country
+
+  fit_one_weight <- function(weight) {
+    positive_rows <- which(is.finite(weight) & weight > 0)
+    fit_data <- dat[positive_rows, , drop = FALSE]
+    fit_weight <- weight[positive_rows]
+
+    fit <- fixest::feglm(
+      fml,
+      data = fit_data,
+      family = "binomial",
+      weights = fit_weight,
+      notes = FALSE,
+      warn = FALSE
+    )
+
+    list(
+      coefficients = coef(fit),
+      used_rows = positive_rows[fixest::obs(fit)],
+      nobs = nobs(fit)
+    )
+  }
+
+  full <- fit_one_weight(dat$W_FSTUWT)
+  full_b <- full$coefficients
+  term_names <- names(full_b)
+
+  replicate_matrix <- matrix(
+    NA_real_,
+    nrow = N_REPLICATES,
+    ncol = length(term_names),
+    dimnames = list(NULL, term_names)
+  )
+
+  for (r in 1:N_REPLICATES) {
+    rep_fit <- fit_one_weight(dat[[REPLICATE_WEIGHTS[r]]])
+    rep_b <- rep_fit$coefficients
+
+    missing_terms <- setdiff(term_names, names(rep_b))
+    if (length(missing_terms) > 0) {
+      stop(
+        "Selection replicate ", r,
+        " omitted coefficients: ",
+        paste(missing_terms, collapse = ", ")
+      )
+    }
+
+    replicate_matrix[r, ] <- rep_b[term_names]
+  }
+
+  fay_multiplier <- 1 / (N_REPLICATES * (1 - FAY_FACTOR)^2)
+
+  variance <- rep(NA_real_, length(term_names))
+  names(variance) <- term_names
+
+  for (j in seq_along(term_names)) {
+    variance[j] <- fay_multiplier *
+      sum((replicate_matrix[, j] - full_b[j])^2)
+  }
+
+  se <- sqrt(variance)
+  z <- full_b / se
+  p <- 2 * pnorm(-abs(z))
+
+  tibble(
+    term = term_names,
+    estimate = as.numeric(full_b),
+    se = as.numeric(se),
+    p = as.numeric(p),
+    lower_95 = as.numeric(full_b - 1.96 * se),
+    upper_95 = as.numeric(full_b + 1.96 * se),
+    OR = exp(as.numeric(full_b)),
+    OR_lower_95 = exp(as.numeric(full_b - 1.96 * se)),
+    OR_upper_95 = exp(as.numeric(full_b + 1.96 * se)),
+    students = full$nobs,
+    schools = n_distinct(dat$school[full$used_rows]),
+    countries = n_distinct(dat$country[full$used_rows])
+  )
+}
+```
+
+## Estimate the twenty self-selection models
+
+```{r selection-estimation, cache=TRUE}
+selection_results_list <- list()
+selection_counter <- 1
+
+for (item in names(AI_ITEMS)) {
+  dat <- pisa %>%
+    mutate(ai_use = .data[[item]]) %>%
+    filter(
+      !is.na(country),
+      !is.na(school),
+      !is.na(ai_use),
+      is.finite(escs),
+      !is.na(female),
+      !is.na(immig),
+      is.finite(W_FSTUWT),
+      W_FSTUWT > 0
+    )
+
+  cat("\nSelf-selection item:", item, "\n")
+
+  for (category_code in 1:5) {
+    category_label <- FREQUENCY_LABELS[category_code]
+    cat("  ", category_label, " vs all other categories\n", sep = "")
+
+    out <- fit_selection_logit(dat, category_code) %>%
+      mutate(
+        item = item,
+        frequency = category_label
+      )
+
+    selection_results_list[[selection_counter]] <- out
+    selection_counter <- selection_counter + 1
+  }
+}
+
+selection_results <- bind_rows(selection_results_list)
+
+readr::write_csv(selection_results,
+                 fs::path(OUTPUT_DIR, "self_selection_results.csv"))
+```
+
+## Consolidated self-selection tables
+
+Only the four substantive background coefficients are printed. Odds ratios above
+one indicate greater odds of belonging to the named frequency category rather
+than the other four categories combined.
+
+```{r selection-tables, results='asis'}
+selection_term_labels <- c(
+  escs = "ESCS",
+  female = "Female",
+  `immig::Second generation` = "Second generation",
+  `immig::First generation` = "First generation"
+)
+
+selection_display <- selection_results %>%
+  filter(term %in% names(selection_term_labels)) %>%
+  mutate(
+    predictor = unname(selection_term_labels[term]),
+    frequency = factor(frequency, levels = FREQUENCY_LABELS),
+    cell = paste0(
+      sprintf("%.2f", OR),
+      "<br>[", sprintf("%.2f", OR_lower_95),
+      ", ", sprintf("%.2f", OR_upper_95), "]"
+    )
+  )
+
+for (item in names(AI_ITEMS)) {
+  cat("\n\n### ", AI_ITEM_LABELS[[item]], "\n\n", sep = "")
+
+  tab <- selection_display %>%
+    filter(.data$item == .env$item) %>%
+    select(frequency, predictor, cell) %>%
+    pivot_wider(names_from = predictor, values_from = cell) %>%
+    arrange(frequency)
+
+  print(knitr::kable(
+    tab,
+    escape = FALSE,
+    caption = paste0(
+      AI_ITEM_LABELS[[item]],
+      ". One-versus-rest odds ratios with Fay-replicate 95% intervals."
+    )
+  ))
+
+  cat("\n")
+}
+```
+
+# 3. Pairwise propensity-score and overlap-weighted comparisons
+
+## Why the comparison is pairwise
+
+This section does not combine Weekly and Daily users. For each AI question it
+makes four separate comparisons
+
+$$Yearly\;vs\;Never,
+\qquad
+Monthly\;vs\;Never,
+\qquad
+Weekly\;vs\;Never,
+\qquad
+Daily\;vs\;Never.$$
+
+For a given comparison, students in the other three AI-frequency categories are
+not part of that comparison.
+
+## Propensity equation
+
+For one pairwise comparison define
+
+$$D_i=1$$
+
+for the target frequency and
+
+$$D_i=0$$
+
+for Never use. The propensity score is estimated with a school-fixed-effect
+logit
+
+$$Pr(D_i=1\mid X_i,\alpha_s)
+=\Lambda(\alpha_s+X_i'\pi),$$
+
+where $X_i$ contains ESCS, gender, immigrant background, perseverance,
+curiosity, goal setting, self-regulation, belonging, family support, and test
+effort.
+
+The fitted probability is
+
+$$e_i=\widehat{Pr}(D_i=1\mid X_i,\alpha_s).$$
+
+## Overlap weights
+
+The overlap component is
+
+$$OW_i=
+\begin{cases}
+1-e_i, & D_i=1,\\
+e_i, & D_i=0.
+\end{cases}$$
+
+Students with $e_i$ near one half receive relatively more influence because both
+AI frequency states are plausible given their observed characteristics. Students
+with a propensity near zero or one receive little overlap weight because they
+have few comparable students in the opposite group.
+
+The PISA weight and overlap weight perform different tasks. The PISA weight
+accounts for unequal sampling probabilities. The overlap weight changes the
+target comparison toward the region of common observed support. The combined
+weight is
+
+$$a_i=w_i^{PISA}\times OW_i.$$
+
+Because the pooled achievement estimand gives every country equal aggregate
+weight, the product is then renormalized within country
+
+$$a_i^*=1000\frac{a_i}{\sum_{j\in c}a_j}.$$
+
+## Three outcome specifications
+
+All three models below are estimated on the same rich complete-case pairwise
+sample. This prevents differences between the three coefficients from being
+caused by a change in the set of students.
+
+Basic school-FE model
+
+$$Y_{ism}=\beta D_i+\gamma_1ESCS_i+\gamma_2Female_i
++\gamma_3Immigrant_i+\alpha_s+\varepsilon_{ism}.$$
+
+Rich school-FE model
+
+$$Y_{ism}=\beta D_i+X_i'\gamma+\alpha_s+\varepsilon_{ism}.$$
+
+Overlap-weighted rich school-FE model
+
+$$Y_{ism}=\beta D_i+X_i'\gamma+\alpha_s+\varepsilon_{ism},$$
+
+estimated with the combined overlap-analysis weight $a_i^*$.
+
+The coefficient $\beta$ remains an observational comparison. Overlap weighting
+balances observed covariates; it does not eliminate bias from unobserved student
+characteristics or reverse causality.
+
+## Why the propensity model is repeated for every replicate
+
+The overlap weight is itself estimated from the data. Treating it as fixed would
+omit that source of design uncertainty. Therefore, for replicate $r$, the
+complete sequence is repeated
+
+$$w_{ir}^{PISA}
+\rightarrow
+\hat e_{ir}
+\rightarrow
+OW_{ir}
+\rightarrow
+a_{ir}^*
+\rightarrow
+\hat\beta_r.$$
+
+The 80 resulting $\hat\beta_r$ values enter the same Fay variance formula used
+above.
+
+## Helpers for the pairwise analysis
+
+```{r propensity-helpers}
+BASIC_RHS <- "treatment + escs + female + i(immig, ref = 'Native')"
+RICH_RHS <- paste0(
+  BASIC_RHS,
+  " + ",
+  paste(RICH_ANALYSIS_VARS, collapse = " + ")
+)
+
+PROPENSITY_RHS <- paste0(
+  "escs + female + i(immig, ref = 'Native') + ",
+  paste(RICH_ANALYSIS_VARS, collapse = " + ")
+)
+
+BASIC_OUTCOME_FORMULA <- make_multi_outcome_formula(BASIC_RHS, "school")
+RICH_OUTCOME_FORMULA <- make_multi_outcome_formula(RICH_RHS, "school")
+PROPENSITY_FORMULA <- as.formula(
+  paste("treatment ~", PROPENSITY_RHS, "| school")
+)
+
+prepare_pairwise_sample <- function(item, target_code) {
+  dat <- pisa %>%
+    mutate(
+      ai_use = .data[[item]],
+      treatment = as.numeric(ai_use == target_code)
+    ) %>%
+    filter(
+      ai_use %in% c(1, target_code),
+      !is.na(country),
+      !is.na(school),
+      is.finite(escs),
+      !is.na(female),
+      !is.na(immig),
+      if_all(all_of(RICH_ANALYSIS_VARS), is.finite),
+      is.finite(W_FSTUWT),
+      W_FSTUWT > 0
+    ) %>%
+    group_by(school) %>%
+    filter(n_distinct(treatment) == 2) %>%
+    ungroup()
+
+  dat
+}
+
+fit_propensity <- function(data, weight) {
+  positive_rows <- which(is.finite(weight) & weight > 0)
+
+  if (length(positive_rows) == 0) {
+    stop("No positive weights are available for the propensity model.")
+  }
+
+  fit_data <- data[positive_rows, , drop = FALSE]
+  fit_weight <- weight[positive_rows]
+
+  fit <- fixest::feglm(
+    PROPENSITY_FORMULA,
+    data = fit_data,
+    family = "binomial",
+    weights = fit_weight,
+    notes = FALSE,
+    warn = FALSE
+  )
+
+  used_local <- fixest::obs(fit)
+
+  list(
+    fit = fit,
+    used_rows = positive_rows[used_local],
+    propensity = as.numeric(predict(fit, type = "response"))
+  )
+}
+
+# Basic and rich outcome models use the ordinary equal-country PISA weights.
+# This helper calculates their Fay variances without any propensity re-estimation.
+estimate_pair_standard_model <- function(data, formula) {
+  estimate_multi_with_replicates(
+    data = data,
+    formula = formula,
+    weight_mode = "equal_country"
+  )
+}
+
+# The overlap model is different because the propensity score changes when the
+# PISA replicate weight changes.
+estimate_pair_overlap_model <- function(data, final_propensity, final_overlap_weight) {
+  analysis_data <- data
+  propensity <- final_propensity
+
+  if (length(propensity) != nrow(analysis_data)) {
+    stop("Final propensity prediction length does not match the pairwise sample.")
+  }
+
+  # The point estimate uses the propensity scores already estimated immediately
+  # before this function is called. This guarantees that Basic FE, Rich FE, and
+  # Overlap-weighted Rich FE use exactly the same students.
+  full <- fit_multi_outcome(
+    analysis_data,
+    RICH_OUTCOME_FORMULA,
+    final_overlap_weight
+  )
+
+  replicate_pieces <- vector("list", N_REPLICATES)
+
+  for (r in 1:N_REPLICATES) {
+    rep_name <- REPLICATE_WEIGHTS[r]
+
+    rep_pisa_weight <- normalize_within_country(
+      analysis_data$country,
+      analysis_data[[rep_name]]
+    )
+
+    # The propensity logit is re-estimated under this replicate weight.
+    rep_propensity_fit <- fit_propensity(
+      analysis_data,
+      rep_pisa_weight
+    )
+
+    rep_rows <- rep_propensity_fit$used_rows
+    rep_data <- analysis_data[rep_rows, , drop = FALSE]
+
+    rep_propensity <- rep_propensity_fit$propensity
+    rep_propensity <- pmin(pmax(rep_propensity, 1e-6), 1 - 1e-6)
+
+    if (length(rep_propensity) != nrow(rep_data)) {
+      stop("Replicate propensity prediction length does not match its retained sample.")
+    }
+
+    rep_overlap_component <- ifelse(
+      rep_data$treatment == 1,
+      1 - rep_propensity,
+      rep_propensity
+    )
+
+    rep_overlap_weight <- make_overlap_analysis_weight(
+      rep_data$country,
+      rep_data[[rep_name]],
+      rep_overlap_component
+    )
+
+    rep_fit <- fit_multi_outcome(
+      rep_data,
+      RICH_OUTCOME_FORMULA,
+      rep_overlap_weight
+    )
+
+    replicate_pieces[[r]] <- rep_fit %>%
+      transmute(
+        outcome,
+        term,
+        replicate = r,
+        replicate_estimate = estimate
+      )
+  }
+
+  replicate_estimates <- bind_rows(replicate_pieces)
+  with_variance <- add_fay_variance(full, replicate_estimates)
+  pooled <- pool_plausible_values(with_variance)
+
+  list(
+    pooled = pooled,
+    nobs = attr(full, "nobs"),
+    used_rows = attr(full, "used_rows")
+  )
+}
+make_balance_table <- function(data, propensity, overlap_weight) {
+  base_weight <- normalize_within_country(data$country, data$W_FSTUWT)
+
+  balance_vars <- c(
+    "escs", "female", "second_gen", "first_gen",
+    RICH_ANALYSIS_VARS
+  )
+
+  pieces <- vector("list", length(balance_vars))
+
+  for (j in seq_along(balance_vars)) {
+    v <- balance_vars[j]
+
+    pieces[[j]] <- tibble(
+      variable = v,
+      smd_before = weighted_smd(
+        data[[v]], data$treatment, base_weight
+      ),
+      smd_after = weighted_smd(
+        data[[v]], data$treatment, overlap_weight
+      )
+    )
+  }
+
+  bind_rows(pieces)
+}
+```
+
+## Estimate every item-frequency comparison
+
+The loops below are intentionally explicit. There are four AI questions and four
+pairwise comparisons for each question. For each pair, the same sample is used
+for the basic, rich, and overlap-weighted outcome models.
+
+```{r propensity-estimation, cache=TRUE}
+propensity_results_list <- list()
+propensity_diagnostics_list <- list()
+propensity_balance_list <- list()
+propensity_counter <- 1
+diagnostic_counter <- 1
+balance_counter <- 1
+
+for (item in names(AI_ITEMS)) {
+  cat("\nPairwise item:", item, "\n")
+
+  for (target_code in 2:5) {
+    target_label <- FREQUENCY_LABELS[target_code]
+    cat("  ", target_label, " vs Never\n", sep = "")
+
+    pair0 <- prepare_pairwise_sample(item, target_code)
+
+    if (nrow(pair0) == 0) {
+      warning("No usable pairwise sample for ", item, " / ", target_label)
+      next
+    }
+
+    # Estimate the final-weight propensity model first. Its retained rows define the
+    # common sample used by all three outcome specifications.
+    initial_weight <- normalize_within_country(pair0$country, pair0$W_FSTUWT)
+    p0 <- fit_propensity(pair0, initial_weight)
+    pair <- pair0[p0$used_rows, , drop = FALSE]
+
+    # Re-fit on the exact final sample so the propensity vector and the outcome
+    # sample have identical row order.
+    pair_weight <- normalize_within_country(pair$country, pair$W_FSTUWT)
+    p_final <- fit_propensity(pair, pair_weight)
+
+    if (length(p_final$propensity) != nrow(pair)) {
+      stop(
+        "The final propensity model dropped additional observations for ",
+        item, " / ", target_label,
+        ". Inspect the pairwise sample before continuing."
+      )
+    }
+
+    propensity <- pmin(pmax(p_final$propensity, 1e-6), 1 - 1e-6)
+
+    overlap_component <- ifelse(
+      pair$treatment == 1,
+      1 - propensity,
+      propensity
+    )
+
+    overlap_weight <- make_overlap_analysis_weight(
+      pair$country,
+      pair$W_FSTUWT,
+      overlap_component
+    )
+
+    # Model A: basic covariates, school FE.
+    basic <- estimate_pair_standard_model(pair, BASIC_OUTCOME_FORMULA)
+
+    # Model B: rich covariates, school FE.
+    rich <- estimate_pair_standard_model(pair, RICH_OUTCOME_FORMULA)
+
+    # Model C: same rich regression, but propensity overlap weights. This function
+    # repeats the propensity estimation for all 80 replicate weights.
+    overlap <- estimate_pair_overlap_model(
+      pair,
+      final_propensity = propensity,
+      final_overlap_weight = overlap_weight
+    )
+
+    # Keep only the treatment coefficient from the outcome regressions.
+    propensity_results_list[[propensity_counter]] <- bind_rows(
+      basic$pooled %>%
+        filter(term == "treatment") %>%
+        mutate(specification = "Basic school FE"),
+      rich$pooled %>%
+        filter(term == "treatment") %>%
+        mutate(specification = "Rich school FE"),
+      overlap$pooled %>%
+        filter(term == "treatment") %>%
+        mutate(specification = "Overlap-weighted rich school FE")
+    ) %>%
+      mutate(
+        item = item,
+        frequency = target_label
+      )
+
+    propensity_counter <- propensity_counter + 1
+
+    # Compact diagnostics for the final-weight propensity model.
+    propensity_diagnostics_list[[diagnostic_counter]] <- tibble(
+      item = item,
+      frequency = target_label,
+      students = nrow(pair),
+      schools = n_distinct(pair$school),
+      countries = n_distinct(pair$country),
+      treated_share = weighted_mean_simple(pair$treatment, pair_weight),
+      propensity_p05 = quantile(propensity, 0.05, na.rm = TRUE),
+      propensity_median = median(propensity, na.rm = TRUE),
+      propensity_p95 = quantile(propensity, 0.95, na.rm = TRUE),
+      overlap_ess = weight_ess(overlap_weight),
+      max_overlap_analysis_weight = max(overlap_weight, na.rm = TRUE)
+    )
+
+    diagnostic_counter <- diagnostic_counter + 1
+
+    propensity_balance_list[[balance_counter]] <-
+      make_balance_table(pair, propensity, overlap_weight) %>%
+      mutate(item = item, frequency = target_label)
+
+    balance_counter <- balance_counter + 1
+  }
+}
+
+propensity_results <- bind_rows(propensity_results_list)
+propensity_diagnostics <- bind_rows(propensity_diagnostics_list)
+propensity_balance <- bind_rows(propensity_balance_list)
+
+readr::write_csv(propensity_results,
+                 fs::path(OUTPUT_DIR, "propensity_outcome_results.csv"))
+readr::write_csv(propensity_diagnostics,
+                 fs::path(OUTPUT_DIR, "propensity_diagnostics.csv"))
+readr::write_csv(propensity_balance,
+                 fs::path(OUTPUT_DIR, "propensity_covariate_balance.csv"))
+```
+
+## Propensity diagnostics
+
+A useful overlap design should reduce absolute standardized mean differences.
+The summary below reports the maximum absolute SMD across the observed
+covariates before and after overlap weighting.
+
+```{r propensity-diagnostic-table}
+balance_summary <- propensity_balance %>%
+  group_by(item, frequency) %>%
+  summarise(
+    max_abs_smd_before = max(abs(smd_before), na.rm = TRUE),
+    max_abs_smd_after = max(abs(smd_after), na.rm = TRUE),
+    .groups = "drop"
+  )
+
+propensity_diagnostics_display <- propensity_diagnostics %>%
+  left_join(balance_summary, by = c("item", "frequency"))
+
+knitr::kable(
+  propensity_diagnostics_display,
+  digits = 3,
+  caption = "Pairwise propensity-score support and balance diagnostics"
+)
+```
+
+## Four propensity-score outcome tables
+
+Each AI question receives one table. Each frequency is compared directly with
+Never users. The three rows within a frequency use the same pairwise
+complete-case sample.
+
+```{r propensity-tables, results='asis'}
+propensity_display <- propensity_results %>%
+  mutate(
+    frequency = factor(frequency, levels = FREQUENCY_LABELS[-1]),
+    specification = factor(
+      specification,
+      levels = c(
+        "Basic school FE",
+        "Rich school FE",
+        "Overlap-weighted rich school FE"
+      )
+    ),
+    domain = factor(domain, levels = DOMAINS),
+    cell = format_estimate_cell(estimate, se, p)
+  )
+
+for (item in names(AI_ITEMS)) {
+  cat("\n\n### ", AI_ITEM_LABELS[[item]], "\n\n", sep = "")
+
+  tab <- propensity_display %>%
+    filter(.data$item == .env$item) %>%
+    mutate(Domain = DOMAIN_LABELS[as.character(domain)]) %>%
+    select(frequency, specification, Domain, cell) %>%
+    pivot_wider(names_from = Domain, values_from = cell) %>%
+    arrange(frequency, specification)
+
+  print(knitr::kable(
+    tab,
+    escape = FALSE,
+    caption = paste0(
+      AI_ITEM_LABELS[[item]],
+      ". Pairwise frequency comparisons against Never users. ",
+      "SEs combine 80 Fay replicates and ten plausible values."
+    )
+  ))
+
+  cat("\n")
+}
+```
+
+# Country inclusion audit across empirical sections
+
+No country is excluded by a manual list. The table below makes model-specific
+losses visible.
+
+```{r final-country-audit}
+panel_country_audit <- panel_model_audit %>%
+  group_by(item) %>%
+  summarise(
+    panel_min_countries = min(countries),
+    panel_max_countries = max(countries),
+    .groups = "drop"
+  )
+
+selection_country_audit <- selection_results %>%
+  group_by(item) %>%
+  summarise(
+    selection_min_countries = min(countries),
+    selection_max_countries = max(countries),
+    .groups = "drop"
+  )
+
+propensity_country_audit <- propensity_diagnostics %>%
+  group_by(item) %>%
+  summarise(
+    propensity_min_countries = min(countries),
+    propensity_max_countries = max(countries),
+    .groups = "drop"
+  )
+
+final_country_audit <- tibble(item = names(AI_ITEMS)) %>%
+  left_join(panel_country_audit, by = "item") %>%
+  left_join(selection_country_audit, by = "item") %>%
+  left_join(propensity_country_audit, by = "item") %>%
+  mutate(source_countries = length(ALL_COUNTRIES))
+
+knitr::kable(
+  final_country_audit,
+  caption = "Country/economy coverage across the three empirical sections"
+)
+
+readr::write_csv(final_country_audit,
+                 fs::path(OUTPUT_DIR, "final_country_inclusion_audit.csv"))
+```
+
+# Interpretation and limitations encoded by the design
+
+The three empirical sections answer different questions and should not be
+described as interchangeable estimators.
+
+The seven pooled achievement regressions describe how the AI-achievement
+association changes as country composition, observed student background, and
+school membership are held fixed. They do not establish temporal ordering or
+eliminate within-school unobserved selection.
+
+The one-versus-rest logits describe which observed student characteristics are
+associated with membership in each AI-frequency group. They are not causal
+adoption models and they do not use achievement as a predictor.
+
+The pairwise overlap analysis asks a narrower question. It compares one
+frequency category with Never use among students who are more comparable on the
+observed covariates. The rich regression and overlap weighting both adjust for
+observed selection. Neither addresses unobserved motivation, prior proficiency
+not captured by the included measures, reverse causality, measurement error in
+reported AI use, or differences in how AI is actually used.
+
+Country/economy coverage can differ across model families because optional PISA
+questionnaire scales are not guaranteed to have the same availability
+everywhere. This file therefore never substitutes a manually chosen country set
+for missing-data transparency. Every model family reports the number of
+countries/economies actually used.
+
+# Output files
+
+The knitted document is accompanied by the following machine-readable files in
+`OUTPUT_DIR`.
+
+```{r output-manifest}
+output_manifest <- tibble(
+  file = c(
+    "country_variable_coverage.csv",
+    "panel_regression_results.csv",
+    "panel_regression_sample_audit.csv",
+    "self_selection_results.csv",
+    "propensity_outcome_results.csv",
+    "propensity_diagnostics.csv",
+    "propensity_covariate_balance.csv",
+    "final_country_inclusion_audit.csv"
+  ),
+  contents = c(
+    "Country-level variable availability before model restrictions",
+    "All seven pooled specifications for all four AI questions and four domains",
+    "Student, school, and country counts for the pooled achievement models",
+    "All twenty one-versus-rest self-selection logits",
+    "Basic, rich, and overlap-weighted pairwise achievement results",
+    "Pairwise propensity support diagnostics",
+    "Covariate standardized mean differences before and after overlap weighting",
+    "Country/economy coverage across all three empirical sections"
+  )
+)
+
+knitr::kable(output_manifest, caption = "Files written by this analysis")
+```
